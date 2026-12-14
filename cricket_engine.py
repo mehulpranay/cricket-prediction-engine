@@ -84,17 +84,30 @@ MAX_TOOL_ATTEMPTS = 2
 # Plain comments, not docstrings: Pydantic would copy a docstring into the schema sent to the model.
 # Field order is generation order, and it matches the order of the old JSON format.
 # No defaults anywhere: strict mode wants every field required.
+# The resolution rule is fixed text with only the team names filled in. The LLM does not write it: a model-written rule
+# once said "NO if ... abandoned with no result", so the resolver (correctly, by that rule) scored washed-out matches NO.
+RESOLUTION_RULE_TEMPLATE = (
+    "Resolves YES if {team1} wins the match (including by DLS method or super over), as shown in the official final result status. "
+    "Resolves NO if {team2} wins. "
+    "If the match is abandoned, has no result, is tied with no winner, or is otherwise not completed, the market is VOID "
+    "(answer UNRESOLVED), not NO."
+)
+
+
+def build_resolution_rule(team1, team2):
+    return RESOLUTION_RULE_TEMPLATE.format(team1=team1, team2=team2)
+
+
 class Market(BaseModel):
     model_config = ConfigDict(extra="forbid")   # additionalProperties: false, which strict mode requires
 
     question: str = Field(description='One yes/no question: will the first-named team win this match, e.g. "Will Southern Brave win this match against Sunrisers Leeds?"')
     probability: float = Field(ge=0.0, le=1.0, description="Your probability, between 0.01 and 0.99, that the question resolves YES (that the first-named team wins).")
     probability_reasoning: str = Field(description="Explain specifically what historical knowledge, team strength, venue history, or contextual factors informed your pre-match probability estimate. Be honest if you have limited information.")
-    resolution_rule: str = Field(description='How the question resolves from the final result status string, e.g. "Resolves YES if India wins, NO if they lose or draw".')
     reasoning: str = Field(description="Explain why this question is compelling and significant for fans: what narrative, rivalry, or stakes make it worth predicting on.")
 
     # minLength is not allowed in strict-mode schemas, so blank strings are rejected here instead
-    @field_validator("question", "resolution_rule")
+    @field_validator("question")
     @classmethod
     def _not_blank(cls, v: str) -> str:
         v = v.strip()
@@ -374,7 +387,7 @@ Match Context:
 You must submit EXACTLY these fields:
 - "question": A binary question framed as "Will {team1} win this match against {team2}?"
 - "probability": A float between 0.01 and 0.99 representing the estimated probability that {team1} wins.
-- "probability_reasoning", "resolution_rule" and "reasoning": see the field descriptions.
+- "probability_reasoning" and "reasoning": see the field descriptions.
 
 Submit your answer by calling the function {MARKET_TOOL_NAME}.
 """
@@ -387,7 +400,7 @@ Submit your answer by calling the function {MARKET_TOOL_NAME}.
         "question": market.question,
         "probability": min(max(market.probability, 0.01), 0.99),   # same 0.01-0.99 range the backtest allows
         "probability_reasoning": market.probability_reasoning,
-        "resolution_rule": market.resolution_rule,
+        "resolution_rule": build_resolution_rule(team1, team2),
         "reasoning": market.reasoning,
     }
 
@@ -421,9 +434,13 @@ def init_db():
             actual_outcome TEXT,
             is_correct INTEGER,
             created_at TEXT,
-            brier_score REAL
+            brier_score REAL,
+            result_status TEXT
         )
     ''')
+    # databases created before this column existed get it added once (the status string Cricbuzz returned when the market was settled)
+    if "result_status" not in [row[1] for row in cursor.execute("PRAGMA table_info(predictions)")]:
+        cursor.execute("ALTER TABLE predictions ADD COLUMN result_status TEXT")
     cursor.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.commit()
     conn.close()
@@ -514,7 +531,7 @@ def resolve_prediction(prediction, status_string):
 You are resolving a cricket prediction based on match result.
 
 Based on the match status, did this question resolve YES or NO?
-If match was abandoned or result is unclear, say UNRESOLVED.
+If the match was abandoned, had no result, was tied with no winner, or the result is unclear, say UNRESOLVED, whatever the rule's other wording.
 
 Submit your answer by calling the function {RESOLUTION_TOOL_NAME} with outcome YES, NO, or UNRESOLVED.
 
@@ -658,22 +675,22 @@ def check_and_resolve(smart=False):
 
                 cursor.execute('''
                     UPDATE predictions 
-                    SET actual_outcome = ?, is_correct = ?, brier_score = ?, market_status = 'RESOLVED'
+                    SET actual_outcome = ?, is_correct = ?, brier_score = ?, market_status = 'RESOLVED', result_status = ?
                     WHERE id = ?
-                ''', (outcome, is_correct, brier_score, pred_id))
+                ''', (outcome, is_correct, brier_score, status, pred_id))
 
                 conn.commit()   # release the write lock now: the next fetch_scorecard() counts its API call through a second connection
-                print(f"✅ RESOLVED #{pred_id}: {question} → {outcome} | Brier: {brier_score:.4f}")
+                print(f"✅ RESOLVED #{pred_id}: {question} → {outcome} | Brier: {brier_score:.4f} | status: {status!r}")
 
             elif outcome == 'UNRESOLVED':
                 cursor.execute('''
                     UPDATE predictions 
-                    SET actual_outcome = 'VOID', market_status = 'VOID'
+                    SET actual_outcome = 'VOID', market_status = 'VOID', result_status = ?
                     WHERE id = ?
-                ''', (pred_id,))
+                ''', (status, pred_id))
 
                 conn.commit()   # same reason as above
-                print(f"⚠️ VOIDED #{pred_id}: Match abandoned or no result.")
+                print(f"⚠️ VOIDED #{pred_id}: Match abandoned or no result (status {status!r}).")
 
             else:
                 print(f"⚠️ Unexpected resolver output {outcome!r} for #{pred_id}; leaving it LOCKED.")
@@ -682,9 +699,9 @@ def check_and_resolve(smart=False):
             if datetime.now(timezone.utc) - start >= timedelta(hours=VOID_AFTER_HOURS):
                 cursor.execute('''
                     UPDATE predictions
-                    SET actual_outcome = 'VOID', market_status = 'VOID'
+                    SET actual_outcome = 'VOID', market_status = 'VOID', result_status = ?
                     WHERE id = ?
-                ''', (pred_id,))
+                ''', (status, pred_id))
                 conn.commit()
                 print(f"⚠️ VOIDED #{pred_id}: no result {VOID_AFTER_HOURS}h after the scheduled start (status {status!r}).")
             else:
